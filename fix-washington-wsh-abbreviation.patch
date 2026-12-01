@@ -1,0 +1,21 @@
+diff --git a/nfl_sync.py b/nfl_sync.py
+index c233a94..03e2a9d 100644
+--- a/nfl_sync.py
++++ b/nfl_sync.py
+@@ -86,6 +86,7 @@ TEAM_MAP = {
+     "LA":  "LAR",
+     "LAS": "LV",  # Las Vegas Raiders
+     "JAC": "JAX",
++    "WSH": "WAS",  # Washington Commanders -- ESPN says WSH, nflverse/our DB say WAS
+ }
+ 
+ 
+@@ -727,7 +728,7 @@ def fetch_espn_team_rosters() -> dict:
+                 pid = item.get("id")
+                 if name and pid:
+                     team_players[name] = int(pid)
+-        rosters[abbr] = team_players
++        rosters[TEAM_MAP.get(abbr, abbr)] = team_players
+ 
+     cache["data"] = rosters
+     cache["fetched_at"] = datetime.now(timezone.utc)
