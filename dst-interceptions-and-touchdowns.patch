@@ -1,0 +1,195 @@
+diff --git a/nfl_sync.py b/nfl_sync.py
+index c233a94..0490902 100644
+--- a/nfl_sync.py
++++ b/nfl_sync.py
+@@ -590,6 +590,16 @@ def fetch_pbp_full_stats(season: int = CURRENT_SEASON,
+                 _bump(team_stats, (defteam, w), "forced_fumbles")
+             if row.get("field_goal_result") == "blocked" or row.get("punt_blocked") == 1:
+                 _bump(team_stats, (defteam, w), "blocked_kicks")
++            if row.get("interception") == 1:
++                _bump(team_stats, (defteam, w), "interceptions")
++
++        # Defensive / special-teams touchdowns (interception, fumble,
++        # kick, punt and blocked-kick returns) credit the scoring team.
++        if row.get("return_touchdown") == 1:
++            _tt = row.get("td_team")
++            td_team_raw = "" if _tt is None or _tt != _tt else str(_tt).upper().strip()
++            if td_team_raw and td_team_raw.lower() != "nan":
++                _bump(team_stats, (TEAM_MAP.get(td_team_raw, td_team_raw), w), "def_tds")
+ 
+     return player_stats, team_stats, id_to_name
+ 
+@@ -849,6 +859,15 @@ def fetch_espn_week_stats(season: int, week: int, season_type: int = 2) -> tuple
+                             if def_td:
+                                 _add_td(pname, "other_tds", def_td)
+                         elif cat_name == "interceptions" and len(stats) >= 3:
++                            try:
++                                n_int = int(stats[0])
++                            except (TypeError, ValueError):
++                                n_int = 0
++                            if n_int:
++                                team_stats.setdefault(team_abbr, {})
++                                team_stats[team_abbr]["interceptions"] = (
++                                    team_stats[team_abbr].get("interceptions", 0) + n_int
++                                )
+                             int_td = int(stats[2])
+                             if int_td:
+                                 _add_td(pname, "other_tds", int_td)
+@@ -884,6 +903,31 @@ def fetch_espn_week_stats(season: int, week: int, season_type: int = 2) -> tuple
+         # actual distance. Best-effort text parsing — if a play's text
+         # doesn't match the expected pattern, that specific bonus is
+         # skipped without affecting the base stats above. --
++        # Team-level defensive / special-teams touchdowns (interception,
++        # fumble, kick, punt and blocked-kick returns), credited to the
++        # team that scored. Taken from scoringPlays by play type so a
++        # return touchdown is counted once, whichever box-score column
++        # ESPN happened to list it under.
++        _id_to_abbr: dict = {}
++        for _t in summary.get("boxscore", {}).get("teams", []):
++            _tm = _t.get("team", {})
++            if _tm.get("id") and _tm.get("abbreviation"):
++                _id_to_abbr[str(_tm["id"])] = str(_tm["abbreviation"]).upper()
++        for sp in summary.get("scoringPlays", []):
++            _lt = (sp.get("type", {}).get("text", "") or "").lower()
++            if "touchdown" not in _lt:
++                continue
++            if any(w in _lt for w in ("passing", "rushing", "receiving")):
++                continue
++            if not any(w in _lt for w in ("return", "opponent", "blocked")):
++                continue
++            _sp_team = sp.get("team", {}) or {}
++            _abbr = str(_sp_team.get("abbreviation") or _id_to_abbr.get(str(_sp_team.get("id")), "")).upper()
++            if _abbr:
++                _abbr = TEAM_MAP.get(_abbr, _abbr)
++                team_stats.setdefault(_abbr, {})
++                team_stats[_abbr]["def_tds"] = team_stats[_abbr].get("def_tds", 0) + 1
++
+         fg_scoring_plays_seen: set = set()
+         for sp in summary.get("scoringPlays", []):
+             type_text = sp.get("type", {}).get("text", "")
+@@ -1534,19 +1578,23 @@ def sync_survivor_week(league_id: int, week: int, season: int) -> dict:
+             if existing:
+                 conn.execute(
+                     "UPDATE survivor_player_scores SET sacks=?, safeties=?, "
+-                    "forced_fumbles=?, blocked_kicks=?, points_allowed=? "
++                    "forced_fumbles=?, blocked_kicks=?, points_allowed=?, "
++                    "interceptions=?, other_tds=? "
+                     "WHERE player_id=? AND week=?",
+                     (tb.get("sacks", 0), tb.get("safeties", 0),
+                      tb.get("forced_fumbles", 0), tb.get("blocked_kicks", 0),
+-                     pa, dst["id"], week)
++                     pa, tb.get("interceptions", 0), tb.get("def_tds", 0),
++                     dst["id"], week)
+                 )
+             else:
+                 conn.execute(
+                     "INSERT INTO survivor_player_scores "
+-                    "(player_id, week, sacks, safeties, forced_fumbles, blocked_kicks, points_allowed) "
+-                    "VALUES (?,?,?,?,?,?,?)",
++                    "(player_id, week, sacks, safeties, forced_fumbles, blocked_kicks, points_allowed, "
++                    "interceptions, other_tds) "
++                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                     (dst["id"], week, tb.get("sacks", 0), tb.get("safeties", 0),
+-                     tb.get("forced_fumbles", 0), tb.get("blocked_kicks", 0), pa)
++                     tb.get("forced_fumbles", 0), tb.get("blocked_kicks", 0), pa,
++                     tb.get("interceptions", 0), tb.get("def_tds", 0))
+                 )
+             added += 1
+         except Exception as e:
+@@ -1932,6 +1980,20 @@ def compute_survivor_lineup_projections(league_id: int, week: int, season: int)
+             if team not in projections:
+                 continue
+             stats = _sleeper_stats_to_our_format(projections[team])
++            # Sleeper's team-defense projection fields (best-effort names;
++            # default to 0 if absent). The generic pass_int mapping above
++            # is for quarterbacks and must not leak into a DST projection.
++            _proj = projections[team]
++            def _pf(*keys):
++                for k in keys:
++                    try:
++                        if _proj.get(k) is not None:
++                            return float(_proj[k])
++                    except (TypeError, ValueError):
++                        pass
++                return 0.0
++            stats["interceptions"] = _pf("int")
++            stats["other_tds"] = _pf("def_td") + _pf("def_st_td") + _pf("st_td")
+             pts = calculate_fantasy_points({"pos": "DST", "multiplier": None}, stats, settings)
+             results[p["id"]] = round(pts, 1)
+             continue
+diff --git a/scoring.py b/scoring.py
+index 67c024b..182f2ba 100644
+--- a/scoring.py
++++ b/scoring.py
+@@ -43,6 +43,8 @@ DEFAULT_SCORING = {
+     "safety":         2.0,
+     "forced_fumble":  1.0,
+     "blocked_kick":   2.0,
++    "def_interception": 2.0,  # each interception the defense makes
++    "def_td":           6.0,  # defensive / special-teams touchdown
+ 
+     # -- points allowed tiers (defense) --
+     "points_allowed_0":      10.0,
+@@ -157,6 +159,10 @@ def calculate_defense_score(stats: dict, settings: dict = None) -> float:
+     score += stats.get("safeties", 0) * settings["safety"]
+     score += stats.get("forced_fumbles", 0) * settings["forced_fumble"]
+     score += stats.get("blocked_kicks", 0) * settings["blocked_kick"]
++    # DST rows reuse the generic `interceptions` / `other_tds` columns for the
++    # defense's own interceptions and defensive/special-teams touchdowns.
++    score += (stats.get("interceptions", 0) or 0) * settings["def_interception"]
++    score += (stats.get("other_tds", 0) or 0) * settings["def_td"]
+     score += _points_allowed_bonus(stats.get("points_allowed"), settings)
+ 
+     return round(score, 2)
+diff --git a/survivor_templates/_scoring_breakdown.html b/survivor_templates/_scoring_breakdown.html
+index 4a384c8..275efa3 100644
+--- a/survivor_templates/_scoring_breakdown.html
++++ b/survivor_templates/_scoring_breakdown.html
+@@ -77,6 +77,8 @@
+     <div class="sb-row"><span class="sb-label">Safety</span><span class="sb-val pos">{{ scoring_settings.safety }}</span></div>
+     <div class="sb-row"><span class="sb-label">Forced Fumble</span><span class="sb-val pos">{{ scoring_settings.forced_fumble }}</span></div>
+     <div class="sb-row"><span class="sb-label">Blocked Kick</span><span class="sb-val pos">{{ scoring_settings.blocked_kick }}</span></div>
++    <div class="sb-row"><span class="sb-label">Interception</span><span class="sb-val pos">{{ scoring_settings.def_interception }}</span></div>
++    <div class="sb-row"><span class="sb-label">Defensive / ST Touchdown</span><span class="sb-val pos">{{ scoring_settings.def_td }}</span></div>
+   </div>
+ </div>
+ 
+diff --git a/survivor_templates/manage.html b/survivor_templates/manage.html
+index 0de8686..6190fd7 100644
+--- a/survivor_templates/manage.html
++++ b/survivor_templates/manage.html
+@@ -292,6 +292,8 @@
+           <div class="form-group"><label>Safety</label><input type="number" step="0.01" name="safety" value="{{ scoring_settings.safety }}"></div>
+           <div class="form-group"><label>Forced Fumble</label><input type="number" step="0.01" name="forced_fumble" value="{{ scoring_settings.forced_fumble }}"></div>
+           <div class="form-group"><label>Blocked Kick</label><input type="number" step="0.01" name="blocked_kick" value="{{ scoring_settings.blocked_kick }}"></div>
++          <div class="form-group"><label>Interception</label><input type="number" step="0.01" name="def_interception" value="{{ scoring_settings.def_interception }}"></div>
++          <div class="form-group"><label>Defensive / ST Touchdown</label><input type="number" step="0.01" name="def_td" value="{{ scoring_settings.def_td }}"></div>
+         </div>
+ 
+         <div style="font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:1rem 0 .4rem">Points Allowed</div>
+diff --git a/survivor_templates/scores.html b/survivor_templates/scores.html
+index b41fcb8..cf197d7 100644
+--- a/survivor_templates/scores.html
++++ b/survivor_templates/scores.html
+@@ -171,6 +171,12 @@
+           {% if p.blocked_kicks and p.blocked_kicks > 0 %}
+           <span class="sc">{{ p.blocked_kicks | int }} blocked kick{% if p.blocked_kicks > 1 %}s{% endif %}</span>
+           {% endif %}
++          {% if p.interceptions and p.interceptions > 0 %}
++          <span class="sc">{{ p.interceptions | int }} INT</span>
++          {% endif %}
++          {% if p.other_tds and p.other_tds > 0 %}
++          <span class="sc">{{ p.other_tds | int }} TD{% if p.other_tds > 1 %}s{% endif %}</span>
++          {% endif %}
+           {% if p.points_allowed is not none %}
+           <span class="sc">{{ p.points_allowed | int }} pts allowed</span>
+           {% endif %}
+@@ -180,7 +186,7 @@
+           {% if p.return_fumbles_lost and p.return_fumbles_lost > 0 %}
+           <span class="sc neg">{{ p.return_fumbles_lost | int }} FUM lost</span>
+           {% endif %}
+-          {% if not p.sacks and not p.safeties and not p.forced_fumbles and not p.blocked_kicks and p.points_allowed is none and not p.return_yards %}
++          {% if not p.sacks and not p.safeties and not p.forced_fumbles and not p.blocked_kicks and p.points_allowed is none and not p.return_yards and not p.interceptions and not p.other_tds %}
+           <span class="sc" style="font-style:italic">no stats</span>
+           {% endif %}
+         {% else %}

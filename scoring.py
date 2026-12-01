@@ -43,6 +43,8 @@ DEFAULT_SCORING = {
     "safety":         2.0,
     "forced_fumble":  1.0,
     "blocked_kick":   2.0,
+    "def_interception": 2.0,  # each interception the defense makes
+    "def_td":           6.0,  # defensive / special-teams touchdown
 
     # -- points allowed tiers (defense) --
     "points_allowed_0":      10.0,
@@ -157,6 +159,10 @@ def calculate_defense_score(stats: dict, settings: dict = None) -> float:
     score += stats.get("safeties", 0) * settings["safety"]
     score += stats.get("forced_fumbles", 0) * settings["forced_fumble"]
     score += stats.get("blocked_kicks", 0) * settings["blocked_kick"]
+    # DST rows reuse the generic `interceptions` / `other_tds` columns for the
+    # defense's own interceptions and defensive/special-teams touchdowns.
+    score += (stats.get("interceptions", 0) or 0) * settings["def_interception"]
+    score += (stats.get("other_tds", 0) or 0) * settings["def_td"]
     score += _points_allowed_bonus(stats.get("points_allowed"), settings)
 
     return round(score, 2)

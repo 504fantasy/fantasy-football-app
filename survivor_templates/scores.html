@@ -171,6 +171,12 @@
           {% if p.blocked_kicks and p.blocked_kicks > 0 %}
           <span class="sc">{{ p.blocked_kicks | int }} blocked kick{% if p.blocked_kicks > 1 %}s{% endif %}</span>
           {% endif %}
+          {% if p.interceptions and p.interceptions > 0 %}
+          <span class="sc">{{ p.interceptions | int }} INT</span>
+          {% endif %}
+          {% if p.other_tds and p.other_tds > 0 %}
+          <span class="sc">{{ p.other_tds | int }} TD{% if p.other_tds > 1 %}s{% endif %}</span>
+          {% endif %}
           {% if p.points_allowed is not none %}
           <span class="sc">{{ p.points_allowed | int }} pts allowed</span>
           {% endif %}
@@ -180,7 +186,7 @@
           {% if p.return_fumbles_lost and p.return_fumbles_lost > 0 %}
           <span class="sc neg">{{ p.return_fumbles_lost | int }} FUM lost</span>
           {% endif %}
-          {% if not p.sacks and not p.safeties and not p.forced_fumbles and not p.blocked_kicks and p.points_allowed is none and not p.return_yards %}
+          {% if not p.sacks and not p.safeties and not p.forced_fumbles and not p.blocked_kicks and p.points_allowed is none and not p.return_yards and not p.interceptions and not p.other_tds %}
           <span class="sc" style="font-style:italic">no stats</span>
           {% endif %}
         {% else %}

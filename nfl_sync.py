@@ -591,6 +591,16 @@ def fetch_pbp_full_stats(season: int = CURRENT_SEASON,
                 _bump(team_stats, (defteam, w), "forced_fumbles")
             if row.get("field_goal_result") == "blocked" or row.get("punt_blocked") == 1:
                 _bump(team_stats, (defteam, w), "blocked_kicks")
+            if row.get("interception") == 1:
+                _bump(team_stats, (defteam, w), "interceptions")
+
+        # Defensive / special-teams touchdowns (interception, fumble,
+        # kick, punt and blocked-kick returns) credit the scoring team.
+        if row.get("return_touchdown") == 1:
+            _tt = row.get("td_team")
+            td_team_raw = "" if _tt is None or _tt != _tt else str(_tt).upper().strip()
+            if td_team_raw and td_team_raw.lower() != "nan":
+                _bump(team_stats, (TEAM_MAP.get(td_team_raw, td_team_raw), w), "def_tds")
 
     return player_stats, team_stats, id_to_name
 
@@ -850,6 +860,15 @@ def fetch_espn_week_stats(season: int, week: int, season_type: int = 2) -> tuple
                             if def_td:
                                 _add_td(pname, "other_tds", def_td)
                         elif cat_name == "interceptions" and len(stats) >= 3:
+                            try:
+                                n_int = int(stats[0])
+                            except (TypeError, ValueError):
+                                n_int = 0
+                            if n_int:
+                                team_stats.setdefault(team_abbr, {})
+                                team_stats[team_abbr]["interceptions"] = (
+                                    team_stats[team_abbr].get("interceptions", 0) + n_int
+                                )
                             int_td = int(stats[2])
                             if int_td:
                                 _add_td(pname, "other_tds", int_td)
@@ -885,6 +904,31 @@ def fetch_espn_week_stats(season: int, week: int, season_type: int = 2) -> tuple
         # actual distance. Best-effort text parsing — if a play's text
         # doesn't match the expected pattern, that specific bonus is
         # skipped without affecting the base stats above. --
+        # Team-level defensive / special-teams touchdowns (interception,
+        # fumble, kick, punt and blocked-kick returns), credited to the
+        # team that scored. Taken from scoringPlays by play type so a
+        # return touchdown is counted once, whichever box-score column
+        # ESPN happened to list it under.
+        _id_to_abbr: dict = {}
+        for _t in summary.get("boxscore", {}).get("teams", []):
+            _tm = _t.get("team", {})
+            if _tm.get("id") and _tm.get("abbreviation"):
+                _id_to_abbr[str(_tm["id"])] = str(_tm["abbreviation"]).upper()
+        for sp in summary.get("scoringPlays", []):
+            _lt = (sp.get("type", {}).get("text", "") or "").lower()
+            if "touchdown" not in _lt:
+                continue
+            if any(w in _lt for w in ("passing", "rushing", "receiving")):
+                continue
+            if not any(w in _lt for w in ("return", "opponent", "blocked")):
+                continue
+            _sp_team = sp.get("team", {}) or {}
+            _abbr = str(_sp_team.get("abbreviation") or _id_to_abbr.get(str(_sp_team.get("id")), "")).upper()
+            if _abbr:
+                _abbr = TEAM_MAP.get(_abbr, _abbr)
+                team_stats.setdefault(_abbr, {})
+                team_stats[_abbr]["def_tds"] = team_stats[_abbr].get("def_tds", 0) + 1
+
         fg_scoring_plays_seen: set = set()
         for sp in summary.get("scoringPlays", []):
             type_text = sp.get("type", {}).get("text", "")
@@ -1535,19 +1579,23 @@ def sync_survivor_week(league_id: int, week: int, season: int) -> dict:
             if existing:
                 conn.execute(
                     "UPDATE survivor_player_scores SET sacks=?, safeties=?, "
-                    "forced_fumbles=?, blocked_kicks=?, points_allowed=? "
+                    "forced_fumbles=?, blocked_kicks=?, points_allowed=?, "
+                    "interceptions=?, other_tds=? "
                     "WHERE player_id=? AND week=?",
                     (tb.get("sacks", 0), tb.get("safeties", 0),
                      tb.get("forced_fumbles", 0), tb.get("blocked_kicks", 0),
-                     pa, dst["id"], week)
+                     pa, tb.get("interceptions", 0), tb.get("def_tds", 0),
+                     dst["id"], week)
                 )
             else:
                 conn.execute(
                     "INSERT INTO survivor_player_scores "
-                    "(player_id, week, sacks, safeties, forced_fumbles, blocked_kicks, points_allowed) "
-                    "VALUES (?,?,?,?,?,?,?)",
+                    "(player_id, week, sacks, safeties, forced_fumbles, blocked_kicks, points_allowed, "
+                    "interceptions, other_tds) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
                     (dst["id"], week, tb.get("sacks", 0), tb.get("safeties", 0),
-                     tb.get("forced_fumbles", 0), tb.get("blocked_kicks", 0), pa)
+                     tb.get("forced_fumbles", 0), tb.get("blocked_kicks", 0), pa,
+                     tb.get("interceptions", 0), tb.get("def_tds", 0))
                 )
             added += 1
         except Exception as e:
@@ -1933,6 +1981,20 @@ def compute_survivor_lineup_projections(league_id: int, week: int, season: int) 
             if team not in projections:
                 continue
             stats = _sleeper_stats_to_our_format(projections[team])
+            # Sleeper's team-defense projection fields (best-effort names;
+            # default to 0 if absent). The generic pass_int mapping above
+            # is for quarterbacks and must not leak into a DST projection.
+            _proj = projections[team]
+            def _pf(*keys):
+                for k in keys:
+                    try:
+                        if _proj.get(k) is not None:
+                            return float(_proj[k])
+                    except (TypeError, ValueError):
+                        pass
+                return 0.0
+            stats["interceptions"] = _pf("int")
+            stats["other_tds"] = _pf("def_td") + _pf("def_st_td") + _pf("st_td")
             pts = calculate_fantasy_points({"pos": "DST", "multiplier": None}, stats, settings)
             results[p["id"]] = round(pts, 1)
             continue
