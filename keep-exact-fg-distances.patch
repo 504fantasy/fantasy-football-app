@@ -1,0 +1,63 @@
+diff --git a/nfl_sync.py b/nfl_sync.py
+index f5108f9..f639e21 100644
+--- a/nfl_sync.py
++++ b/nfl_sync.py
+@@ -1507,6 +1507,27 @@ def sleeper_dst_stats_to_row(st: dict) -> dict:
+     }
+ 
+ 
++def keep_exact_fg(existing_json, new_json):
++    """
++    Decide which per-kick field goal list to store when a Sleeper sync
++    refreshes a row. Sleeper only supplies an estimate of each kick, so
++    distances already on file (e.g. exact ones from ESPN) are kept when they
++    have the same number of kicks and the same total yardage as the new data.
++    The rough "all but the longest are equal" placeholder pattern older
++    syncs wrote is NOT worth keeping, so that is replaced by the new estimate.
++    """
++    try:
++        e = sorted(float(x.get("distance", 0)) for x in json.loads(existing_json or "[]"))
++        n = sorted(float(x.get("distance", 0)) for x in json.loads(new_json or "[]"))
++    except Exception:
++        return new_json
++    if not e or len(e) != len(n) or abs(sum(e) - sum(n)) > 0.51:
++        return new_json
++    if len(e) >= 3 and len(set(e[:-1])) == 1 and len(set(e)) > 1:
++        return new_json  # looks like the old placeholder, not real distances
++    return existing_json
++
++
+ def _upsert_score_row(conn, player_id: int, week: int, fields: dict) -> None:
+     existing = conn.execute(
+         "SELECT id FROM survivor_player_scores WHERE player_id=? AND week=?", (player_id, week)
+@@ -1564,7 +1585,15 @@ def sync_survivor_week_sleeper(conn, league_id: int, week: int, season: int,
+             if ov and ov["override_points"] is not None:
+                 skipped += 1
+                 continue
+-            _upsert_score_row(conn, p["id"], week, to_row(st))
++            fields = to_row(st)
++            if "field_goals_json" in fields:
++                prev = conn.execute(
++                    "SELECT field_goals_json FROM survivor_player_scores WHERE player_id=? AND week=?",
++                    (p["id"], week),
++                ).fetchone()
++                if prev:
++                    fields["field_goals_json"] = keep_exact_fg(prev["field_goals_json"], fields["field_goals_json"])
++            _upsert_score_row(conn, p["id"], week, fields)
+             added += 1
+         except Exception as e:
+             logger.error(f"[survivor] sleeper sync error player={p['name']}: {e}")
+diff --git a/restore_fg_distances.py b/restore_fg_distances.py
+index e5e165f..7babaa3 100644
+--- a/restore_fg_distances.py
++++ b/restore_fg_distances.py
+@@ -48,6 +48,9 @@ for r in rows:
+     if sorted(old_d) == sorted(new_d):
+         same += 1
+         continue
++    if len(old_d) >= 3 and len(set(sorted(old_d)[:-1])) == 1 and len(set(old_d)) > 1:
++        skipped += 1          # backup itself holds the old placeholder pattern
++        continue
+     print(f"  week {r['week']:>2} {r['name']:24s} {[int(x) for x in sorted(new_d)]} -> {[int(x) for x in sorted(old_d)]}")
+     restored += 1
+     if apply:

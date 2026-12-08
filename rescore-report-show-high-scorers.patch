@@ -1,0 +1,15 @@
+diff --git a/rescore_impact_report.py b/rescore_impact_report.py
+index e411985..2f0ee2b 100644
+--- a/rescore_impact_report.py
++++ b/rescore_impact_report.py
+@@ -73,6 +73,10 @@ for week in range(first, last + 1):
+     if order_changes:
+         changed_weeks += 1
+     print(f"\n=== Week {week}: {len(moved)} of {len(now)} teams change; ranking order {'CHANGES' if order_changes else 'unchanged'} ===")
++    print("  Highest 3 now:     ", ", ".join(f"{teams.get(t, t)} {now[t]:.1f}" for t in reversed(rank_now[-3:])))
++    print("  Highest 3 re-scored:", ", ".join(f"{teams.get(t, t)} {new[t]:.1f}" for t in reversed(rank_new[-3:])))
++    if rank_now[-1] != rank_new[-1]:
++        print("  *** WEEK'S HIGH SCORER WOULD CHANGE ***")
+     print("  Lowest 3 now:      ", ", ".join(f"{teams.get(t, t)} {now[t]:.1f}" for t in rank_now[:3]))
+     print("  Lowest 3 re-scored:", ", ".join(f"{teams.get(t, t)} {new[t]:.1f}" for t in rank_new[:3]))
+     if order_changes:

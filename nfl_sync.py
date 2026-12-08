@@ -785,7 +785,11 @@ def fetch_espn_week_stats(season: int, week: int, season_type: int = 2) -> tuple
     )
     sb = _espn_curl_json(scoreboard_url)
     if not sb:
-        return {}, {}
+        # Raise instead of returning empty data. An empty result here used
+        # to crash the caller's 3-value unpack, and -- had it not -- would
+        # have let the sync carry on and overwrite every defense's real
+        # stats with zeros. A failed fetch must write nothing.
+        raise RuntimeError(f"ESPN scoreboard unavailable (week={week}, seasontype={season_type})")
 
     player_stats: dict[str, dict] = {}
     name_to_espn_id: dict[str, int] = {}
@@ -874,11 +878,15 @@ def fetch_espn_week_stats(season: int, week: int, season_type: int = 2) -> tuple
                                 _add_td(pname, "other_tds", int_td)
                         elif cat_name == "kickReturns" and len(stats) >= 5:
                             player_stats[pname]["return_yards"] = player_stats[pname].get("return_yards", 0) + float(stats[1])
+                            team_stats.setdefault(team_abbr, {})
+                            team_stats[team_abbr]["return_yards"] = team_stats[team_abbr].get("return_yards", 0) + float(stats[1])
                             kr_td = int(stats[4])
                             if kr_td:
                                 _add_td(pname, "other_tds", kr_td)
                         elif cat_name == "puntReturns" and len(stats) >= 5:
                             player_stats[pname]["return_yards"] = player_stats[pname].get("return_yards", 0) + float(stats[1])
+                            team_stats.setdefault(team_abbr, {})
+                            team_stats[team_abbr]["return_yards"] = team_stats[team_abbr].get("return_yards", 0) + float(stats[1])
                             pr_td = int(stats[4])
                             if pr_td:
                                 _add_td(pname, "other_tds", pr_td)
@@ -1337,6 +1345,265 @@ def _normalize_name_for_match(name: str) -> tuple[str, str]:
     return ("", name.strip().lower())
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Sleeper stats fallback (used when ESPN is unreachable, e.g. blocked)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def fetch_sleeper_week_stats(season: int, week: int, season_type: str = "regular") -> dict:
+    """
+    Fetch Sleeper's actual (not projected) weekly stats:
+    {sleeper_player_id_or_team_abbr: {stat_name: value}}. Raises if the
+    request fails or comes back empty, so a failure can never be mistaken
+    for "nobody scored anything".
+    """
+    import subprocess
+    import time
+    url = f"https://api.sleeper.app/v1/stats/nfl/{season_type}/{season}/{week}"
+    last_error = None
+    for attempt in range(3):
+        try:
+            result = subprocess.run(
+                ["curl", "-s", "--max-time", "30", url],
+                capture_output=True, text=True, timeout=35
+            )
+            if result.returncode == 0 and result.stdout:
+                data = json.loads(result.stdout)
+                if isinstance(data, dict) and data:
+                    return data
+            last_error = f"returncode={result.returncode}, bytes={len(result.stdout or '')}"
+        except Exception as e:
+            last_error = str(e)
+        time.sleep(1 + attempt)
+    raise RuntimeError(f"Sleeper stats unavailable ({url}): {last_error}")
+
+
+def _sg(stats: dict, key: str, default: float = 0.0) -> float:
+    try:
+        v = stats.get(key)
+        return float(v) if v is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+_FG_BUCKETS = [  # (sleeper key, lowest, highest distance in that bucket)
+    ("fgm_0_19", 18, 19), ("fgm_20_29", 20, 29), ("fgm_30_39", 30, 39),
+    ("fgm_40_49", 40, 49), ("fgm_50p", 50, 70),
+]
+
+
+def _estimate_fg_distances(st: dict) -> list:
+    """
+    Best-estimate per-kick field goal distances from Sleeper's stats, which
+    give only: made count, total made-FG yards, longest make, and a count per
+    distance bucket. The total (all the scoring uses) is always exact. Each
+    kick is placed in its bucket, the longest is pinned to the real longest,
+    and the remaining yards are spread over the other kicks within their
+    buckets' limits -- exact whenever only one kick is unknown, close
+    (typically within a yard or two) otherwise.
+    """
+    fgm = int(_sg(st, "fgm"))
+    if fgm <= 0:
+        return []
+    total = _sg(st, "fgm_yds")
+    lng = _sg(st, "fgm_lng")
+    if fgm == 1:
+        return [{"distance": total or lng}]
+
+    slots = []  # [low, high] per kick
+    for key, lo, hi in _FG_BUCKETS:
+        slots += [[lo, hi]] * int(_sg(st, key))
+    if len(slots) != fgm or not lng or not total:
+        # Bucket data missing or inconsistent: longest + even share of the rest.
+        rest = max(0.0, total - lng)
+        each = rest / (fgm - 1)
+        return [{"distance": each}] * (fgm - 1) + [{"distance": lng}]
+
+    slots.sort(key=lambda b: b[0])
+    vals = [float((lo + hi) // 2) for lo, hi in slots]
+    # The longest make is a known exact value: pin it to the top-bucket kick.
+    vals[-1] = lng
+    free = list(range(len(vals) - 1))
+    need = total - sum(vals)
+    # Spread the remaining difference over unpinned kicks, respecting buckets.
+    for _ in range(10):
+        if not free or abs(need) < 0.5:
+            break
+        share = need / len(free)
+        moved = 0.0
+        still_free = []
+        for i in free:
+            lo, hi = slots[i]
+            new = min(max(vals[i] + share, lo), hi)
+            moved += new - vals[i]
+            vals[i] = new
+            if lo < new < hi:
+                still_free.append(i)
+        need -= moved
+        free = still_free
+    out = [round(v) for v in vals]
+    out[-1] = int(round(lng))
+    # Make the rounded distances add up to the exact total again.
+    drift = int(round(total)) - sum(out)
+    for i in range(len(out) - 2, -1, -1):
+        if drift == 0:
+            break
+        step = 1 if drift > 0 else -1
+        lo, hi = slots[i]
+        while drift != 0 and lo <= out[i] + step <= hi:
+            out[i] += step
+            drift -= step
+    return [{"distance": float(d)} for d in out]
+
+
+def sleeper_player_stats_to_row(st: dict) -> dict:
+    """Map one player's Sleeper actual stats onto survivor_player_scores columns."""
+    rush_td, rec_td, pass_td = _sg(st, "rush_td"), _sg(st, "rec_td"), _sg(st, "pass_td")
+    st_td = _sg(st, "st_td") or (_sg(st, "kr_td") + _sg(st, "pr_td"))
+    other_tds = rush_td + rec_td + st_td
+
+    fg_list = _estimate_fg_distances(st)
+
+    fga = _sg(st, "fga")
+    fg_missed = _sg(st, "fgmiss") or max(0.0, fga - fgm)
+
+    return {
+        "receptions": _sg(st, "rec"),
+        "receiving_yards": _sg(st, "rec_yd"),
+        "rushing_yards": _sg(st, "rush_yd"),
+        "passing_yards": _sg(st, "pass_yd"),
+        "return_yards": _sg(st, "kr_yd") + _sg(st, "pr_yd"),
+        "total_tds": pass_td + other_tds,
+        "passing_tds": pass_td,
+        "other_tds": other_tds,
+        "fumbles_lost": _sg(st, "fum_lost"),
+        "interceptions": _sg(st, "pass_int"),
+        "two_pt_conversions": _sg(st, "rush_2pt") + _sg(st, "rec_2pt"),
+        "pass_40_completions": _sg(st, "pass_cmp_40p"),
+        # Sleeper's "40p" counts are cumulative (40 or more); our columns are
+        # exclusive (50+ never also counts as 40+).
+        "pass_td_40": max(0.0, _sg(st, "pass_td_40p") - _sg(st, "pass_td_50p")),
+        "pass_td_50": _sg(st, "pass_td_50p"),
+        "rush_td_40": max(0.0, _sg(st, "rush_td_40p") - _sg(st, "rush_td_50p")),
+        "rush_td_50": _sg(st, "rush_td_50p"),
+        "rec_td_40": max(0.0, _sg(st, "rec_td_40p") - _sg(st, "rec_td_50p")),
+        "rec_td_50": _sg(st, "rec_td_50p"),
+        "pat_made": _sg(st, "xpm"),
+        "fg_missed": fg_missed,
+        "field_goals_json": json.dumps(fg_list),
+    }
+
+
+def sleeper_dst_stats_to_row(st: dict) -> dict:
+    """Map one team-defense Sleeper entry onto survivor_player_scores columns."""
+    return {
+        "sacks": _sg(st, "sack"),
+        "safeties": _sg(st, "safe"),
+        "forced_fumbles": _sg(st, "ff"),
+        "blocked_kicks": _sg(st, "blk_kick"),
+        "points_allowed": int(_sg(st, "pts_allow")) if st.get("pts_allow") is not None else None,
+        "interceptions": _sg(st, "int"),
+        "other_tds": _sg(st, "def_td") + _sg(st, "def_st_td") + _sg(st, "st_td"),
+        "return_yards": _sg(st, "def_kr_yd") + _sg(st, "def_pr_yd"),
+    }
+
+
+def keep_exact_fg(existing_json, new_json):
+    """
+    Decide which per-kick field goal list to store when a Sleeper sync
+    refreshes a row. Sleeper only supplies an estimate of each kick, so
+    distances already on file (e.g. exact ones from ESPN) are kept when they
+    have the same number of kicks and the same total yardage as the new data.
+    The rough "all but the longest are equal" placeholder pattern older
+    syncs wrote is NOT worth keeping, so that is replaced by the new estimate.
+    """
+    try:
+        e = sorted(float(x.get("distance", 0)) for x in json.loads(existing_json or "[]"))
+        n = sorted(float(x.get("distance", 0)) for x in json.loads(new_json or "[]"))
+    except Exception:
+        return new_json
+    if not e or len(e) != len(n) or abs(sum(e) - sum(n)) > 0.51:
+        return new_json
+    if len(e) >= 3 and len(set(e[:-1])) == 1 and len(set(e)) > 1:
+        return new_json  # looks like the old placeholder, not real distances
+    return existing_json
+
+
+def _upsert_score_row(conn, player_id: int, week: int, fields: dict) -> None:
+    existing = conn.execute(
+        "SELECT id FROM survivor_player_scores WHERE player_id=? AND week=?", (player_id, week)
+    ).fetchone()
+    if existing:
+        set_clause = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(
+            f"UPDATE survivor_player_scores SET {set_clause} WHERE player_id=? AND week=?",
+            (*fields.values(), player_id, week),
+        )
+    else:
+        cols = ", ".join(["player_id", "week"] + list(fields.keys()))
+        qs = ", ".join(["?"] * (2 + len(fields)))
+        conn.execute(
+            f"INSERT INTO survivor_player_scores ({cols}) VALUES ({qs})",
+            (player_id, week, *fields.values()),
+        )
+
+
+def sync_survivor_week_sleeper(conn, league_id: int, week: int, season: int,
+                               season_type: str = "regular") -> dict:
+    """
+    Fallback sync from Sleeper's actual weekly stats, matched strictly by
+    survivor_players.sleeper_id (DST rows by team abbreviation). Players with
+    no sleeper_id or no stats entry are left untouched, and rows carrying a
+    commissioner override are skipped. Closes `conn`.
+    """
+    added = skipped = errors = 0
+    data = fetch_sleeper_week_stats(season, week, season_type)
+    players = conn.execute(
+        "SELECT id, name, position, nfl_team, sleeper_id FROM survivor_players WHERE league_id=?",
+        (league_id,),
+    ).fetchall()
+    for p in players:
+        try:
+            if p["position"] == "DST":
+                team = (p["nfl_team"] or "").upper()
+                st = data.get(team) or data.get(TEAM_MAP.get(team, team))
+                if st is None:
+                    for k, v in TEAM_MAP.items():
+                        if v == team and k in data:
+                            st = data[k]
+                            break
+                to_row = sleeper_dst_stats_to_row
+            else:
+                st = data.get(str(p["sleeper_id"])) if p["sleeper_id"] else None
+                to_row = sleeper_player_stats_to_row
+            if not st:
+                skipped += 1
+                continue
+            ov = conn.execute(
+                "SELECT override_points FROM survivor_player_scores WHERE player_id=? AND week=?",
+                (p["id"], week),
+            ).fetchone()
+            if ov and ov["override_points"] is not None:
+                skipped += 1
+                continue
+            fields = to_row(st)
+            if "field_goals_json" in fields:
+                prev = conn.execute(
+                    "SELECT field_goals_json FROM survivor_player_scores WHERE player_id=? AND week=?",
+                    (p["id"], week),
+                ).fetchone()
+                if prev:
+                    fields["field_goals_json"] = keep_exact_fg(prev["field_goals_json"], fields["field_goals_json"])
+            _upsert_score_row(conn, p["id"], week, fields)
+            added += 1
+        except Exception as e:
+            logger.error(f"[survivor] sleeper sync error player={p['name']}: {e}")
+            errors += 1
+    conn.commit()
+    conn.close()
+    return {"added": added, "skipped": skipped, "errors": errors,
+            "week": week, "season": season, "source": "sleeper"}
+
+
 def sync_survivor_week(league_id: int, week: int, season: int) -> dict:
     """
     Auto-sync one week of a Survivor league's player stats into
@@ -1429,9 +1696,18 @@ def sync_survivor_week(league_id: int, week: int, season: int) -> dict:
             f"[survivor] No nflverse data for league={league_id} week={week} — "
             f"using ESPN box-score fallback instead"
         )
-        espn_players, espn_teams, espn_name_to_id = fetch_espn_week_stats(
-            season, espn_week, season_type=espn_season_type
-        )
+        try:
+            espn_players, espn_teams, espn_name_to_id = fetch_espn_week_stats(
+                season, espn_week, season_type=espn_season_type
+            )
+        except RuntimeError as espn_err:
+            # ESPN unreachable (e.g. blocked) -- fall back to Sleeper's
+            # actual weekly stats instead of leaving the week empty.
+            logger.warning(f"[survivor] {espn_err}; falling back to Sleeper stats "
+                           f"for league={league_id} week={week}")
+            if is_preseason:
+                raise
+            return sync_survivor_week_sleeper(conn, league_id, week, season)
         player_stats = {(name, week): stats for name, stats in espn_players.items()}
         team_stats = {(team, week): stats for team, stats in espn_teams.items()}
         id_to_name = {name: name for name in espn_players}
@@ -1526,6 +1802,7 @@ def sync_survivor_week(league_id: int, week: int, season: int) -> dict:
                 "receptions": stats.get("receptions", 0),
                 "receiving_yards": stats.get("receiving_yards", 0),
                 "rushing_yards": stats.get("rushing_yards", 0),
+                "return_yards": stats.get("return_yards", 0),
                 "passing_yards": stats.get("passing_yards", 0),
                 "total_tds": passing_tds + other_tds,
                 "passing_tds": passing_tds,
@@ -1580,22 +1857,23 @@ def sync_survivor_week(league_id: int, week: int, season: int) -> dict:
                 conn.execute(
                     "UPDATE survivor_player_scores SET sacks=?, safeties=?, "
                     "forced_fumbles=?, blocked_kicks=?, points_allowed=?, "
-                    "interceptions=?, other_tds=? "
+                    "interceptions=?, other_tds=?, return_yards=? "
                     "WHERE player_id=? AND week=?",
                     (tb.get("sacks", 0), tb.get("safeties", 0),
                      tb.get("forced_fumbles", 0), tb.get("blocked_kicks", 0),
                      pa, tb.get("interceptions", 0), tb.get("def_tds", 0),
-                     dst["id"], week)
+                     tb.get("return_yards", 0), dst["id"], week)
                 )
             else:
                 conn.execute(
                     "INSERT INTO survivor_player_scores "
                     "(player_id, week, sacks, safeties, forced_fumbles, blocked_kicks, points_allowed, "
-                    "interceptions, other_tds) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    "interceptions, other_tds, return_yards) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (dst["id"], week, tb.get("sacks", 0), tb.get("safeties", 0),
                      tb.get("forced_fumbles", 0), tb.get("blocked_kicks", 0), pa,
-                     tb.get("interceptions", 0), tb.get("def_tds", 0))
+                     tb.get("interceptions", 0), tb.get("def_tds", 0),
+                     tb.get("return_yards", 0))
                 )
             added += 1
         except Exception as e:

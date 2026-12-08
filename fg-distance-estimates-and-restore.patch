@@ -1,0 +1,168 @@
+diff --git a/nfl_sync.py b/nfl_sync.py
+index 7ca9f4d..f5108f9 100644
+--- a/nfl_sync.py
++++ b/nfl_sync.py
+@@ -1385,24 +1385,83 @@ def _sg(stats: dict, key: str, default: float = 0.0) -> float:
+         return default
+ 
+ 
++_FG_BUCKETS = [  # (sleeper key, lowest, highest distance in that bucket)
++    ("fgm_0_19", 18, 19), ("fgm_20_29", 20, 29), ("fgm_30_39", 30, 39),
++    ("fgm_40_49", 40, 49), ("fgm_50p", 50, 70),
++]
++
++
++def _estimate_fg_distances(st: dict) -> list:
++    """
++    Best-estimate per-kick field goal distances from Sleeper's stats, which
++    give only: made count, total made-FG yards, longest make, and a count per
++    distance bucket. The total (all the scoring uses) is always exact. Each
++    kick is placed in its bucket, the longest is pinned to the real longest,
++    and the remaining yards are spread over the other kicks within their
++    buckets' limits -- exact whenever only one kick is unknown, close
++    (typically within a yard or two) otherwise.
++    """
++    fgm = int(_sg(st, "fgm"))
++    if fgm <= 0:
++        return []
++    total = _sg(st, "fgm_yds")
++    lng = _sg(st, "fgm_lng")
++    if fgm == 1:
++        return [{"distance": total or lng}]
++
++    slots = []  # [low, high] per kick
++    for key, lo, hi in _FG_BUCKETS:
++        slots += [[lo, hi]] * int(_sg(st, key))
++    if len(slots) != fgm or not lng or not total:
++        # Bucket data missing or inconsistent: longest + even share of the rest.
++        rest = max(0.0, total - lng)
++        each = rest / (fgm - 1)
++        return [{"distance": each}] * (fgm - 1) + [{"distance": lng}]
++
++    slots.sort(key=lambda b: b[0])
++    vals = [float((lo + hi) // 2) for lo, hi in slots]
++    # The longest make is a known exact value: pin it to the top-bucket kick.
++    vals[-1] = lng
++    free = list(range(len(vals) - 1))
++    need = total - sum(vals)
++    # Spread the remaining difference over unpinned kicks, respecting buckets.
++    for _ in range(10):
++        if not free or abs(need) < 0.5:
++            break
++        share = need / len(free)
++        moved = 0.0
++        still_free = []
++        for i in free:
++            lo, hi = slots[i]
++            new = min(max(vals[i] + share, lo), hi)
++            moved += new - vals[i]
++            vals[i] = new
++            if lo < new < hi:
++                still_free.append(i)
++        need -= moved
++        free = still_free
++    out = [round(v) for v in vals]
++    out[-1] = int(round(lng))
++    # Make the rounded distances add up to the exact total again.
++    drift = int(round(total)) - sum(out)
++    for i in range(len(out) - 2, -1, -1):
++        if drift == 0:
++            break
++        step = 1 if drift > 0 else -1
++        lo, hi = slots[i]
++        while drift != 0 and lo <= out[i] + step <= hi:
++            out[i] += step
++            drift -= step
++    return [{"distance": float(d)} for d in out]
++
++
+ def sleeper_player_stats_to_row(st: dict) -> dict:
+     """Map one player's Sleeper actual stats onto survivor_player_scores columns."""
+     rush_td, rec_td, pass_td = _sg(st, "rush_td"), _sg(st, "rec_td"), _sg(st, "pass_td")
+     st_td = _sg(st, "st_td") or (_sg(st, "kr_td") + _sg(st, "pr_td"))
+     other_tds = rush_td + rec_td + st_td
+ 
+-    fgm = int(_sg(st, "fgm"))
+-    fg_list = []
+-    if fgm == 1:
+-        fg_list = [{"distance": _sg(st, "fgm_yds") or _sg(st, "fgm_lng")}]
+-    elif fgm > 1:
+-        # Sleeper gives total made-FG yards and the longest make, not each
+-        # kick. The total (all the kicker scoring uses) is exact; the
+-        # individual split is the longest plus an even share of the rest.
+-        lng = _sg(st, "fgm_lng")
+-        rest = max(0.0, _sg(st, "fgm_yds") - lng)
+-        each = rest / (fgm - 1)
+-        fg_list = [{"distance": each}] * (fgm - 1) + [{"distance": lng}]
++    fg_list = _estimate_fg_distances(st)
+ 
+     fga = _sg(st, "fga")
+     fg_missed = _sg(st, "fgmiss") or max(0.0, fga - fgm)
+diff --git a/restore_fg_distances.py b/restore_fg_distances.py
+new file mode 100644
+index 0000000..e5e165f
+--- /dev/null
++++ b/restore_fg_distances.py
+@@ -0,0 +1,62 @@
++"""
++Restore exact per-kick field goal distances from a database backup taken
++before the Sleeper re-sync (which stored estimated per-kick distances).
++Only copies a kicker's distances when the backup has the same number of
++kicks and the same total yardage as the current row -- so scoring is never
++changed. DRY RUN by default; pass --apply to write.
++
++Usage: ./venv/bin/python3 restore_fg_distances.py data/survivor.db.bak-XXXX [--apply]
++"""
++import json
++import os
++import sqlite3
++import sys
++
++if len(sys.argv) < 2:
++    sys.exit(__doc__)
++backup_path = sys.argv[1]
++apply = "--apply" in sys.argv
++
++cur = sqlite3.connect(os.environ.get("SURVIVOR_DB_PATH", "data/survivor.db"))
++cur.row_factory = sqlite3.Row
++bak = sqlite3.connect(backup_path)
++bak.row_factory = sqlite3.Row
++
++rows = cur.execute(
++    "SELECT ps.player_id, ps.week, ps.field_goals_json, p.name "
++    "FROM survivor_player_scores ps JOIN survivor_players p ON p.id=ps.player_id "
++    "WHERE p.position='K' AND ps.field_goals_json IS NOT NULL AND ps.field_goals_json NOT IN ('', '[]')"
++).fetchall()
++
++restored = same = skipped = 0
++for r in rows:
++    old = bak.execute(
++        "SELECT field_goals_json FROM survivor_player_scores WHERE player_id=? AND week=?",
++        (r["player_id"], r["week"]),
++    ).fetchone()
++    try:
++        new_list = json.loads(r["field_goals_json"])
++        old_list = json.loads(old["field_goals_json"]) if old and old["field_goals_json"] else []
++    except Exception:
++        skipped += 1
++        continue
++    new_d = [float(x.get("distance", 0)) for x in new_list]
++    old_d = [float(x.get("distance", 0)) for x in old_list]
++    if not old_d or len(old_d) != len(new_d) or abs(sum(old_d) - sum(new_d)) > 0.51:
++        skipped += 1          # backup disagrees with Sleeper's total: keep current
++        continue
++    if sorted(old_d) == sorted(new_d):
++        same += 1
++        continue
++    print(f"  week {r['week']:>2} {r['name']:24s} {[int(x) for x in sorted(new_d)]} -> {[int(x) for x in sorted(old_d)]}")
++    restored += 1
++    if apply:
++        cur.execute(
++            "UPDATE survivor_player_scores SET field_goals_json=? WHERE player_id=? AND week=?",
++            (old["field_goals_json"], r["player_id"], r["week"]),
++        )
++if apply:
++    cur.commit()
++print(f"\n{'RESTORED' if apply else 'WOULD RESTORE'}: {restored} | already identical: {same} | left as-is: {skipped}")
++if not apply:
++    print("Dry run -- nothing written. Re-run with --apply to write.")

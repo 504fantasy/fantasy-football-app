@@ -302,7 +302,16 @@ def _survivor_get_week(league_id: int) -> list:
         ).fetchone()
         conn.close()
         current = row["current_week"] if row else 1
-        return list(range(1, max(1, current) + 1))
+        current = max(1, current)
+        # Only the current and previous week on every cycle: re-syncing
+        # every past week each cycle (every 60s during games) meant
+        # hundreds of ESPN requests a minute and got the server rate-limited.
+        # Older weeks are refreshed in full once a day, for late stat
+        # corrections.
+        from datetime import datetime, timezone
+        if datetime.now(timezone.utc).hour == 9:
+            return list(range(1, current + 1))
+        return list(range(max(1, current - 1), current + 1))
     except Exception:
         return [1]
 
